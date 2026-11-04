@@ -1,3 +1,4 @@
+import json
 import streamlit as st
 import pandas as pd
 from database import initialize_database, log_leads_to_db, cached_fetch, cache_report
@@ -31,26 +32,39 @@ st.markdown("**Features:** Fuzzy Typo Correction | Dual-View UI | Algorithmic Ve
 
 # 4. Data Processing
 raw_data = None
+is_live = run_mode == "LIVE (External APIs)"
 
-if run_mode == "TEST (Local Offline Data)":
+if not is_live:
     try:
         # Reads real JSON response archived locally on disk
         raw_data = load_fixture("mock_open_ninja_leads.json")
-        st.info("🟢 Offline Test Mode Active: Loaded real JSON data from `data/fixtures/mock_open_ninja_leads.json`.")
+        st.info("🟢 Offline Test Mode Active: Loaded JSON data from `data/fixtures/mock_open_ninja_leads.json`.")
     except FileNotFoundError:
         st.error("No local fixture found. Save a real JSON payload to `data/fixtures/mock_open_ninja_leads.json` to enable offline testing.")
 else:
     if st.button("Fetch & Enrich Leads"):
         with st.spinner(f"Checking cache / querying API for {target_city}, {target_state}..."):
             # Read-first: only calls fetch_leads when the cache is missing or older than 48h
-            raw_data, msg = cached_fetch(
+            data, msg = cached_fetch(
                 api_source, target_city, target_state, fetch_leads,
                 force_refresh=force_refresh,
             )
-            if raw_data:
+            if data:
                 st.success(msg)
+                # Keep the result across Streamlit reruns (e.g. after clicking download)
+                st.session_state["live_raw"] = data
+                st.session_state["live_label"] = f"{target_city}, {target_state} ({api_source})"
             else:
                 st.error(msg)
+    raw_data = st.session_state.get("live_raw")
+    if raw_data:
+        st.caption(f"Showing live results for: {st.session_state.get('live_label')}")
+        st.download_button(
+            "⬇️ Download this real response (use it as your offline fixture)",
+            data=json.dumps(raw_data, indent=2),
+            file_name="mock_open_ninja_leads.json",
+            mime="application/json",
+        )
 
 # 5. UI Rendering
 if raw_data:
@@ -58,7 +72,9 @@ if raw_data:
 
     if listings:
         df = pd.DataFrame(listings)
-        log_leads_to_db(listings, api_source if run_mode == "LIVE (External APIs)" else "Local Test File")
+        # Only real (LIVE) data is stored; dummy test data must not pollute the database
+        if is_live:
+            log_leads_to_db(listings, api_source)
         render_metrics_banner(listings, crawl_depth)
         render_property_blocks(listings, df)
     else:
