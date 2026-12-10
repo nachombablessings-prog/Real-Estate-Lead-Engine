@@ -1,7 +1,7 @@
-import json
 import streamlit as st
 import pandas as pd
-from database import initialize_database, log_leads_to_db, cached_fetch, cache_report
+from database import (initialize_database, log_leads_to_db, cached_fetch,
+                      cache_report, configure_master, master_enabled)
 from api import fetch_leads, extract_listings, OPENWEB_NINJA_ENDPOINTS
 from storage import load_fixture
 from ui import render_metrics_banner, render_property_blocks
@@ -9,6 +9,12 @@ from ui import render_metrics_banner, render_property_blocks
 # 1. Boot Sequence
 st.set_page_config(page_title="Autonomous Real-Estate Lead Engine", layout="wide")
 initialize_database()
+
+# Permanent store (survives app sleeps). Keys live in Streamlit Secrets, never in GitHub.
+try:
+    configure_master(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+except Exception:
+    pass  # not configured: the app still works, but saved data is lost when it sleeps
 
 # 2. Sidebar Settings
 st.sidebar.header("Target Parameters")
@@ -21,6 +27,11 @@ st.sidebar.header("System Settings")
 run_mode = st.sidebar.radio("Execution Mode:", ["LIVE (External APIs)", "TEST (Local Offline Data)"])
 api_source = st.sidebar.selectbox("Live API Source:", list(OPENWEB_NINJA_ENDPOINTS.keys()))
 force_refresh = st.sidebar.checkbox("Force refresh (uses an API credit)", value=False)
+
+if master_enabled():
+    st.sidebar.success("Permanent store: connected")
+else:
+    st.sidebar.warning("Permanent store NOT connected: saved cities are lost when the app sleeps.")
 
 # Cache performance: shows how many API calls the cache has saved you
 with st.sidebar.expander("Cache & quota report"):
@@ -36,22 +47,22 @@ is_live = run_mode == "LIVE (External APIs)"
 
 if not is_live:
     try:
-        # Reads real JSON response archived locally on disk
         raw_data = load_fixture("mock_open_ninja_leads.json")
-        st.info("🟢 Offline Test Mode Active: Loaded JSON data from `data/fixtures/mock_open_ninja_leads.json`.")
+        st.info("🟡 TEST mode: showing DUMMY sample data (the same listings for every city). "
+                "Nothing is saved. Switch to LIVE for real data.")
     except FileNotFoundError:
-        st.error("No local fixture found. Save a real JSON payload to `data/fixtures/mock_open_ninja_leads.json` to enable offline testing.")
+        st.error("No local fixture found. Save a JSON payload to `data/fixtures/mock_open_ninja_leads.json` to enable offline testing.")
 else:
+    # Typing a city costs nothing. Only this button can reach the API,
+    # and only when that city is not already saved.
     if st.button("Fetch & Enrich Leads"):
-        with st.spinner(f"Checking cache / querying API for {target_city}, {target_state}..."):
-            # Read-first: only calls fetch_leads when the cache is missing or older than 48h
+        with st.spinner(f"Checking saved data / querying API for {target_city}, {target_state}..."):
             data, msg = cached_fetch(
                 api_source, target_city, target_state, fetch_leads,
                 force_refresh=force_refresh,
             )
             if data:
                 st.success(msg)
-                # Keep the result across Streamlit reruns (e.g. after clicking download)
                 st.session_state["live_raw"] = data
                 st.session_state["live_label"] = f"{target_city}, {target_state} ({api_source})"
             else:
@@ -59,12 +70,6 @@ else:
     raw_data = st.session_state.get("live_raw")
     if raw_data:
         st.caption(f"Showing live results for: {st.session_state.get('live_label')}")
-        st.download_button(
-            "⬇️ Download this real response (use it as your offline fixture)",
-            data=json.dumps(raw_data, indent=2),
-            file_name="mock_open_ninja_leads.json",
-            mime="application/json",
-        )
 
 # 5. UI Rendering
 if raw_data:
@@ -72,8 +77,7 @@ if raw_data:
 
     if listings:
         df = pd.DataFrame(listings)
-        # Only real (LIVE) data is stored; dummy test data must not pollute the database
-        if is_live:
+        if is_live:  # only real data is stored; dummy test data never touches the database
             log_leads_to_db(listings, api_source)
         render_metrics_banner(listings, crawl_depth)
         render_property_blocks(listings, df)
