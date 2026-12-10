@@ -408,64 +408,205 @@ def log_leads_to_db(listings, source="unknown"):
     return len(rows)
 
 
+# --------------------------------------------------------------------------
+# Permanent "master" store (Supabase REST API).
+# Local SQLite is the fast, disposable layer; this is the layer that survives
+# app sleeps/reboots. One row per (source, city, state) - never one big file.
+# --------------------------------------------------------------------------
+_master = {"url": None, "key": None, "last_error": None, "down_until": 0.0}
+_count_cache = {"value": None, "at": 0.0}
+
+
+def configure_master(url, key):
+    _master["url"] = url.rstrip("/") if url else None
+    _master["key"] = key or None
+    _master["last_error"] = None
+    _master["down_until"] = 0.0
+
+
+def master_enabled():
+    return bool(_master["url"] and _master["key"])
+
+
+def master_status():
+    if not master_enabled():
+        return "not configured (cache resets when the app sleeps)"
+    return "connected" if not _master["last_error"] else f"error: {_master['last_error']}"
+
+
+def _m_request(method, table, params=None, body=None, prefer=None):
+    """Tiny PostgREST client. Never raises; returns None on any failure."""
+    import requests
+    if time.time() < _master["down_until"]:      # recently failed: don't stall the UI
+        return None
+    headers = {"apikey": _master["key"], "Content-Type": "application/json"}
+    if _master["key"].startswith("eyJ"):          # legacy JWT-style keys also need Bearer
+        headers["Authorization"] = "Bearer " + _master["key"]
+    if prefer:
+        headers["Prefer"] = prefer
+    try:
+        r = requests.request(
+            method, f"{_master['url']}/rest/v1/{table}", params=params,
+            data=json.dumps(body) if body is not None else None,
+            headers=headers, timeout=8)
+    except Exception as e:
+        _master["last_error"] = f"{type(e).__name__}"
+        _master["down_until"] = time.time() + 30
+        return None
+    if r.status_code >= 400:
+        _master["last_error"] = f"HTTP {r.status_code}: {r.text[:150]}"
+        _master["down_until"] = time.time() + 30
+        return None
+    _master["last_error"] = None
+    return r
+
+
+def _master_get(key):
+    r = _m_request("GET", "city_cache", params={
+        "cache_key": f"eq.{key}", "select": "payload,fetched_at", "limit": 1})
+    if r is None:
+        return None
+    rows = r.json()
+    return rows[0] if rows else None
+
+
+def _master_put(key, source, city, state, payload, fetched_at):
+    r = _m_request("POST", "city_cache", params={"on_conflict": "cache_key"},
+                   body={"cache_key": key, "source": source, "city": city.strip().lower(),
+                         "state": state.strip().lower(), "payload": payload,
+                         "fetched_at": int(fetched_at)},
+                   prefer="resolution=merge-duplicates,return=minimal")
+    return r is not None
+
+
+def _master_log_call(key):
+    _m_request("POST", "api_call_log", body={"cache_key": key, "called_at": int(time.time())},
+               prefer="return=minimal")
+    _count_cache["at"] = 0.0
+
+
+def _month_start_epoch():
+    n = datetime.now(timezone.utc)
+    return int(datetime(n.year, n.month, 1, tzinfo=timezone.utc).timestamp())
+
+
+def _calls_used(fresh=False):
+    """API calls this month: the permanent count if reachable, else the local one."""
+    if master_enabled():
+        if not fresh and _count_cache["value"] is not None and time.time() - _count_cache["at"] < 60:
+            return _count_cache["value"]
+        r = _m_request("GET", "api_call_log", params={
+            "called_at": f"gte.{_month_start_epoch()}", "select": "id", "limit": 1},
+            prefer="count=exact")
+        if r is not None:
+            try:
+                n = int(r.headers.get("Content-Range", "").split("/")[-1])
+                _count_cache.update(value=n, at=time.time())
+                return n
+            except ValueError:
+                pass
+    return calls_used_this_month()
+
+
 def cached_fetch(source, city, state, fetch_fn, ttl_hours=DEFAULT_TTL_HOURS,
-                 force_refresh=False, monthly_limit=MONTHLY_CALL_LIMIT):
+                 force_refresh=False, monthly_limit=MONTHLY_CALL_LIMIT,
+                 min_refresh_minutes=60):
     """
-    Cache wrapper around api.fetch_leads.
+    Two-tier, per-city, read-first wrapper around api.fetch_leads.
+      1. local SQLite cache (fast, disposable)
+      2. permanent master store (survives sleeps; copied back into local)
+      3. the API (costs a credit; result saved to BOTH tiers automatically)
     fetch_fn(source, city, state) -> (raw_data, msg)   # your existing signature
-    Returns (raw_data, msg) so app.py barely changes.
+    Returns (raw_data, msg).
     """
     key = f"{source}|{city.strip().lower()}|{state.strip().lower()}"
 
-    def _read(max_age_hours=None):
+    def _local_get(max_age_h=None):
         r = get_conn().execute(
             "SELECT payload, fetched_at FROM raw_cache WHERE cache_key=?", (key,)).fetchone()
         if r is None:
             return None
         age_h = (time.time() - r["fetched_at"]) / 3600
-        if max_age_hours is not None and age_h > max_age_hours:
+        if max_age_h is not None and age_h > max_age_h:
             return None
         return json.loads(r["payload"]), age_h
 
-    if not force_refresh:
-        hit = _read(ttl_hours)
-        if hit:
-            _bump("hits"); _flush_stats()
-            return hit[0], f"Served from local cache (fetched {hit[1]:.1f}h ago). 0 API calls used."
+    def _local_put(raw, fetched_at):
+        with _tx() as conn:
+            conn.execute(
+                "INSERT INTO raw_cache VALUES (?,?,?) ON CONFLICT(cache_key) DO UPDATE "
+                "SET payload=excluded.payload, fetched_at=excluded.fetched_at",
+                (key, json.dumps(raw), int(fetched_at)))
 
-    with _lock_for(key):
-        if not force_refresh:
-            hit = _read(ttl_hours)
+    def _master_read(max_age_h=None):
+        if not master_enabled():
+            return None
+        row = _master_get(key)
+        if not row:
+            return None
+        age_h = (time.time() - row["fetched_at"]) / 3600
+        if max_age_h is not None and age_h > max_age_h:
+            return None
+        return row["payload"], age_h, row["fetched_at"]
+
+    def _fresh(max_age_h):
+        hit = _local_get(max_age_h)
+        if hit:
+            return hit[0], hit[1], "local cache"
+        m = _master_read(max_age_h)
+        if m:
+            _local_put(m[0], m[2])               # keep the ORIGINAL fetch time
+            return m[0], m[1], "permanent store"
+        return None
+
+    with _lock_for(key):                          # one API call per city at a time
+        if force_refresh:
+            recent = _fresh(min_refresh_minutes / 60)
+            if recent:                            # guards against accidental double-spend
+                _bump("hits"); _flush_stats()
+                return recent[0], (f"Refresh skipped: {city} data is only "
+                                   f"{recent[1] * 60:.0f} min old. 0 API calls used.")
+        else:
+            hit = _fresh(ttl_hours)
             if hit:
                 _bump("hits"); _flush_stats()
-                return hit[0], f"Served from local cache (fetched {hit[1]:.1f}h ago). 0 API calls used."
+                return hit[0], (f"Served from {hit[2]} (fetched {hit[1]:.1f}h ago). "
+                                "0 API calls used.")
 
         _bump("misses")
-        stale = _read()
-        if calls_used_this_month() >= monthly_limit:
+        stale = _local_get()
+        if stale is None:
+            m = _master_read()
+            stale = (m[0], m[1]) if m else None
+
+        if _calls_used(fresh=True) >= monthly_limit:
             _flush_stats()
             if stale:
-                return stale[0], "Monthly API limit reached. Showing older cached data."
-            return None, f"Monthly API limit ({monthly_limit}) reached and nothing cached yet."
+                return stale[0], "Monthly API limit reached. Showing older saved data."
+            return None, f"Monthly API limit ({monthly_limit}) reached and nothing saved for {city}."
 
         _count_call()
+        _master_log_call(key)
         try:
             raw, msg = fetch_fn(source, city, state)
-        except Exception as e:  # network errors etc.
+        except Exception as e:
             raw, msg = None, f"API error: {e}"
+
         if raw:
-            with _tx() as conn:
-                conn.execute(
-                    "INSERT INTO raw_cache VALUES (?,?,?) ON CONFLICT(cache_key) DO UPDATE "
-                    "SET payload=excluded.payload, fetched_at=excluded.fetched_at",
-                    (key, json.dumps(raw), int(time.time())))
+            now = int(time.time())
+            _local_put(raw, now)
+            if master_enabled() and not _master_put(key, source, city, state, raw, now):
+                msg += " (Warning: could not save to the permanent store.)"
             _flush_stats()
             return raw, msg
-        _bump("stale_served") if stale else None
+
+        if stale:
+            _bump("stale_served")
         _flush_stats()
         if stale:
-            return stale[0], f"{msg} Showing older cached data."
+            return stale[0], f"{msg} Showing older saved data."
         return None, msg
+
 
 # --------------------------------------------------------------------------
 # Deal signals (pure local SQL, $0)
@@ -524,7 +665,7 @@ def cache_report(monthly_limit=MONTHLY_CALL_LIMIT):
     s = conn.execute("SELECT COALESCE(SUM(hits),0) h, COALESCE(SUM(misses),0) m, "
                      "COALESCE(SUM(stale_served),0) st FROM cache_stats").fetchone()
     total = s["h"] + s["m"]
-    used = calls_used_this_month()
+    used = _calls_used()
     return {
         "requests": total,
         "cache_hits": s["h"],
@@ -534,6 +675,7 @@ def cache_report(monthly_limit=MONTHLY_CALL_LIMIT):
         "stale_served": s["st"],
         "api_calls_this_month": used,
         "api_calls_remaining": max(monthly_limit - used, 0),
+        "permanent_store": master_status(),
         "listings_stored": conn.execute("SELECT COUNT(*) FROM listings").fetchone()[0],
         "db_size_mb": round(os.path.getsize(DB_PATH) / 1_048_576, 2) if os.path.exists(DB_PATH) else 0,
     }
