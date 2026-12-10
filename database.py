@@ -418,7 +418,9 @@ _count_cache = {"value": None, "at": 0.0}
 
 
 def configure_master(url, key):
-    _master["url"] = url.rstrip("/") if url else None
+    url = str(url).strip().strip('"').strip("'").rstrip("/") if url else ""
+    key = str(key).strip().strip('"').strip("'") if key else ""
+    _master["url"] = url or None
     _master["key"] = key or None
     _master["last_error"] = None
     _master["down_until"] = 0.0
@@ -437,6 +439,8 @@ def master_status():
 def _m_request(method, table, params=None, body=None, prefer=None):
     """Tiny PostgREST client. Never raises; returns None on any failure."""
     import requests
+    if not master_enabled():                      # secrets not set: local-only mode
+        return None
     if time.time() < _master["down_until"]:      # recently failed: don't stall the UI
         return None
     headers = {"apikey": _master["key"], "Content-Type": "application/json"}
@@ -480,6 +484,8 @@ def _master_put(key, source, city, state, payload, fetched_at):
 
 
 def _master_log_call(key):
+    if not master_enabled():
+        return
     _m_request("POST", "api_call_log", body={"cache_key": key, "called_at": int(time.time())},
                prefer="return=minimal")
     _count_cache["at"] = 0.0
